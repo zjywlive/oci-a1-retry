@@ -52,8 +52,8 @@ ssh-keygen -t ed25519 -f ~/.ssh/oci-free -C oci-free
 ### 4. 下载脚本，安装依赖
 
 ```sh
-git clone https://github.com/zjywlive/oci-tokyo-a1-retry.git
-cd oci-tokyo-a1-retry
+git clone https://github.com/zjywlive/oci-a1-retry.git
+cd oci-a1-retry
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
@@ -152,3 +152,5 @@ python -m unittest -v
 ## 致谢与声明
 
 重试思路参考了 [a1-hunter](https://github.com/ethereaglehq/oracle-free-tier-instance-hunter) 和 [oci-arm-catcher](https://github.com/deeplabua/oci-arm-catcher)。本项目与 Oracle 无关，请遵守 Oracle Cloud 的服务条款，风险自负。
+
+以 [MIT 许可证](LICENSE) 发布。
