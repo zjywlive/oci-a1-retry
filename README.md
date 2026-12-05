@@ -1,55 +1,55 @@
-# OCI Always Free A1 抢机脚本
+# OCI Always Free A1 retry launcher
 
-在甲骨文云（Oracle Cloud, OCI）上自动重试创建 Always Free 的 Ampere A1 实例（ARM，默认 2 OCPU / 12 GB），直到抢到为止。任何区域都能用：脚本自动使用你账户的 **主区域（home region）**，这是唯一能创建 Always Free 资源的区域。
+**English** | [简体中文](README.zh-CN.md)
 
-> English: a careful retry launcher for OCI Always Free Ampere A1 instances. It works in any home region, rotates availability domains, never creates a duplicate instance, refuses anything outside the free allowance unless you pass `--allow-paid`, and can install an optional keep-alive so Oracle never reclaims the VM as idle. See `python oci_retry.py --help`.
+Keeps retrying the creation of an Oracle Cloud (OCI) Always Free Ampere A1 instance (ARM, 2 OCPU / 12 GB by default) until capacity frees up. It works in any region: the script always targets your account's **home region**, the only region where Always Free resources can be created.
 
-## 它做了什么
+## What it does
 
-- 遇到 `Out of host capacity`（容量不足）就等一会儿再试，默认每 120 秒一次；遇到 429 限流或网络故障会指数退避（最长 30 分钟）。
-- 区域有多个可用域（AD）时轮流尝试，例如 Ashburn、Phoenix、Frankfurt 各有 3 个。
-- **不会重复开机**：网络超时等结果不明确的情况，用同一个 OCI Retry Token 重试，OCI 会把它当成同一次请求。创建被接受后，脚本把实例 ID 记到本地状态文件，之后只查询状态，不再提交创建。
-- **默认不花钱**：提交前检查账户里已有的 A1 用量和磁盘总量，超出 Always Free 额度（2 OCPU / 12 GB，块存储 200 GB）就停下来。确实想开更大的，要显式加 `--allow-paid`。
-- 权限不足、额度用完这类不是容量问题的错误，会直接停下，不会无限重试。
-- 自动选最新的 Ubuntu 或 Oracle Linux ARM 镜像，自动找你唯一的公网子网；没有网络的话，`network` 命令能一键建好。
-- 可选 `--keepalive`：开机时自动装一个最低优先级的 CPU 负载，防止被判定为闲置回收（见下文）。
+- Waits and retries on `Out of host capacity`, every 120 seconds by default. Backs off exponentially (up to 30 minutes) on HTTP 429 or network failures.
+- Rotates through every availability domain (AD) in the region. Ashburn, Phoenix and Frankfurt, for example, have three each.
+- **Never launches twice.** When a result is ambiguous, such as a timeout, it retries with the same OCI retry token, so OCI treats it as the same request. Once a launch is accepted, the instance ID goes into a local state file, and later runs only check that instance.
+- **Free by default.** Before each attempt it adds up the A1 instances and volumes you already have, and stops if the launch would go beyond the Always Free allowance (2 OCPU / 12 GB of A1, 200 GB of block storage). Larger launches need an explicit `--allow-paid`.
+- Stops on errors that are not about capacity, such as missing permissions or exhausted limits, instead of retrying forever.
+- Picks the newest Ubuntu or Oracle Linux ARM image and finds your one public subnet. With no network yet, the `network` command creates one.
+- Optional `--keepalive` installs a lowest-priority CPU load at first boot so Oracle never reclaims the VM as idle (see below).
 
-只用 Oracle 官方 Python SDK（`oci`），没有其他依赖。凭据和状态文件都只留在你自己的电脑上。
+The only dependency is Oracle's official Python SDK (`oci`). Credentials and state stay on your machine.
 
-## 准备工作（约 10 分钟）
+## Setup (about 10 minutes)
 
-需要 macOS 或 Linux，Windows 请在 WSL 里运行；Python 3.9 或更新版本。
+You need macOS or Linux (on Windows, use WSL) and Python 3.9 or newer.
 
-### 1. 注册 OCI，记住主区域
+### 1. Sign up and note your home region
 
-注册时选的区域就是主区域，**之后不能改**。热门区（东京、首尔、新加坡、大阪等）很难抢到；还没注册的话，选人少的区会轻松很多。
+The region you choose at sign-up is your home region and **cannot be changed later**. Popular regions (Tokyo, Seoul, Singapore, Osaka and others) are very hard to get A1 capacity in. If you have not signed up yet, a quieter region makes this much easier.
 
-### 2. 创建 API 签名密钥，写好 `~/.oci/config`
+### 2. Create an API signing key and `~/.oci/config`
 
-1. 登录控制台 → 右上角头像 → **My profile（我的概要信息）** → **API keys** → **Add API key**。
-2. 选 **Generate API key pair**，下载 **私钥**（`.pem`），点 **Add**。
-3. 页面会显示一段配置预览，复制下来存成 `~/.oci/config`，把最后一行 `key_file` 改成私钥的实际路径：
+1. In the Console, open the profile menu (top right) → **My profile** → **API keys** → **Add API key**.
+2. Choose **Generate API key pair**, download the **private key** (`.pem`), then click **Add**.
+3. Copy the configuration preview into `~/.oci/config` and set `key_file` to where you saved the private key:
 
    ```ini
    [DEFAULT]
    user=ocid1.user.oc1..xxxx
    fingerprint=xx:xx:...
    tenancy=ocid1.tenancy.oc1..xxxx
-   region=ap-tokyo-1          # 必须是你的主区域
+   region=us-ashburn-1        # must be your home region
    key_file=~/.oci/oci_api_key.pem
    ```
 
-4. 收紧权限：`chmod 600 ~/.oci/config ~/.oci/oci_api_key.pem`。
+4. Lock down the files: `chmod 600 ~/.oci/config ~/.oci/oci_api_key.pem`.
 
-### 3. 准备 SSH 密钥（以后登录新机器用）
+### 3. Create an SSH key (to log in to the new VM)
 
 ```sh
 ssh-keygen -t ed25519 -f ~/.ssh/oci-free -C oci-free
 ```
 
-会生成私钥 `~/.ssh/oci-free` 和公钥 `~/.ssh/oci-free.pub`。脚本只需要 **公钥**。
+This creates the private key `~/.ssh/oci-free` and the public key `~/.ssh/oci-free.pub`. The script only needs the **public** key.
 
-### 4. 下载脚本，安装依赖
+### 4. Get the script and install the SDK
 
 ```sh
 git clone https://github.com/zjywlive/oci-a1-retry.git
@@ -59,98 +59,98 @@ source .venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
-### 5. 网络（只需一次）
+### 5. Network (once)
 
-新注册的账户通常还没有 VCN。运行下面的命令，会创建 VCN、互联网网关、默认路由和一个公网子网。默认安全列表已经放行 SSH（22 端口）。已经有公网子网的话，它什么都不做。
+New accounts usually have no VCN. This command creates a VCN, an internet gateway, a default route and one public subnet. The default security list already allows SSH (port 22). If you already have a public subnet, it does nothing.
 
 ```sh
 python oci_retry.py network
 ```
 
-## 使用
+## Usage
 
-先只读核对一遍。这一步不会创建任何东西，能检查凭据、主区域、镜像、子网和免费额度：
+Run a read-only check first. It creates nothing, and verifies your credentials, home region, image, subnet and free allowance:
 
 ```sh
 python oci_retry.py plan --ssh-public-key ~/.ssh/oci-free.pub --keepalive
 ```
 
-没问题就开始抢：
+If that passes, start retrying:
 
 ```sh
 python oci_retry.py run --ssh-public-key ~/.ssh/oci-free.pub --keepalive
 ```
 
-抢到后会打印公网 IP 和登录命令，例如：
+On success it prints the public IP and the login command, for example:
 
 ```sh
-ssh -i ~/.ssh/oci-free ubuntu@<公网IP>
+ssh -i ~/.ssh/oci-free ubuntu@<public-ip>
 ```
 
-**让它一直跑**：
-- macOS：在命令前加 `caffeinate -i`，防止闲置睡眠（合盖仍会睡眠）。
-- Linux 服务器：用 `tmux` 或 `screen`，退出 SSH 后照样在跑。
-- 按 `Ctrl+C` 停止。中途停了，用同一条命令重新运行，会接着检查，不会重复开机。
+**Keeping it running**:
+- macOS: prefix the command with `caffeinate -i` to prevent idle sleep (closing the lid still sleeps).
+- Linux server: run it inside `tmux` or `screen` so it survives logging out.
+- Press `Ctrl+C` to stop. Rerun the same command to resume; it will not launch a second instance.
 
-### 常用参数
+### Options
 
-| 参数 | 默认值 | 说明 |
+| Option | Default | Description |
 |---|---|---|
-| `--ocpus` / `--memory` | 2 / 12 | 规格。超过免费额度要加 `--allow-paid` |
-| `--boot-gb` | 100 | 启动盘大小，最小 50。所有磁盘合计 200 GB 以内免费 |
-| `--os` | `ubuntu` | `ubuntu` 或 `oracle-linux`（登录用户分别是 `ubuntu`、`opc`） |
-| `--os-version` | Ubuntu 24.04 / OL 9 | 例如 `22.04`、`26.04`、`8`、`10` |
-| `--minimal` | 关 | 使用 Ubuntu Minimal 镜像（更小，常用工具要自己装） |
-| `--name` | `free-a1` | 实例名。同名实例已存在时会拒绝 |
-| `--ad` | 全部轮换 | 只试某几个 AD，例如 `--ad 1` 或 `--ad 1,3` |
-| `--interval` | 120 | 两次尝试的间隔（秒），最小 30 |
-| `--keepalive` | 关 | 装保活负载，见下文 |
-| `--subnet-id` | 自动 | 有多个公网子网时，指定用哪一个 |
-| `--image-id` | 自动 | 指定镜像 OCID |
-| `--profile` / `--oci-config` | `DEFAULT` / `~/.oci/config` | 使用其他 OCI 配置 |
-| `--allow-paid` | 关 | 跳过免费额度检查。**可能产生费用** |
+| `--ocpus` / `--memory` | 2 / 12 | Shape size. Anything beyond the free allowance needs `--allow-paid` |
+| `--boot-gb` | 100 | Boot volume size, minimum 50. All volumes together are free up to 200 GB |
+| `--os` | `ubuntu` | `ubuntu` or `oracle-linux` (login user `ubuntu` or `opc`) |
+| `--os-version` | Ubuntu 24.04 / OL 9 | For example `22.04`, `26.04`, `8`, `10` |
+| `--minimal` | off | Use the Ubuntu Minimal image (smaller; install common tools yourself) |
+| `--name` | `free-a1` | Instance name. Refuses to run if an instance with that name exists |
+| `--ad` | all, rotating | Only try some ADs, for example `--ad 1` or `--ad 1,3` |
+| `--interval` | 120 | Seconds between attempts, minimum 30 |
+| `--keepalive` | off | Install the keep-alive load, see below |
+| `--subnet-id` | auto | Which public subnet to use when you have several |
+| `--image-id` | auto | Use a specific image OCID |
+| `--profile` / `--oci-config` | `DEFAULT` / `~/.oci/config` | Use another OCI config |
+| `--allow-paid` | off | Skip the free-allowance checks. **You may be charged** |
 
-## 提高成功率的经验
+## Tips for getting capacity
 
-- **升级为 Pay As You Go（按量计费）是效果最明显的办法。** 社区里很多人反映，免费账户抢几周都没结果，升级后几分钟到一天就能开出来。升级后，Always Free 额度内的资源照样免费。升级时信用卡上会有一笔约 $100 的临时预授权，之后会撤销。Oracle 没有承诺升级后容量优先，所以这只是经验，不是保证。**升级前先停掉脚本**，免得升级生效时多开一台。
-- 间隔不用太短：60–120 秒足够，太频繁容易触发 429 限流。
-- 规格越小越容易塞进空位，但之后再扩容同样要过容量检查。
-- 东京、首尔、新加坡这类热门区，免费账户等几周到几个月都很正常。
+- **Upgrading to Pay As You Go helps the most.** Many people report weeks of failures on a Free Tier account, then success within minutes to a day after upgrading. Always Free resources stay free after the upgrade. The upgrade places a temporary hold of about $100 on your card, which is released. Oracle does not promise upgraded accounts get capacity first, so this is experience, not a guarantee. **Stop the script before you upgrade** so it cannot launch a second instance when the upgrade takes effect.
+- No need for very short intervals: 60–120 seconds is plenty, and shorter intervals invite HTTP 429.
+- Smaller shapes fit into free gaps more easily, but growing an instance later needs capacity too.
+- In popular regions such as Tokyo, Seoul or Singapore, weeks to months of waiting on a Free Tier account is normal.
 
-## 闲置回收与 `--keepalive`
+## Idle reclamation and `--keepalive`
 
-Oracle 的 Always Free 文档写明：连续 7 天内，CPU 使用率的 95 分位、网络使用率、内存使用率（A1）都低于 20% 的实例，**可能被回收**。
+Oracle's Always Free documentation says an instance **may be reclaimed** if, over 7 days, its 95th-percentile CPU, its network and (for A1) its memory utilization all stay below 20%.
 
-加 `--keepalive` 后，新实例开机时，cloud-init 会安装 `keepalive-cpu.service`：
+With `--keepalive`, cloud-init installs `keepalive-cpu.service` at first boot:
 
-- 机器空闲时，整机 CPU 保持在约 30%。
-- 它放在一个权重最低的 systemd slice 里，并使用 `SCHED_IDLE` 调度，**有真实负载时会完全让出 CPU**，实测几乎不影响其他程序。
-- 不想要的话，执行 `sudo systemctl disable --now keepalive-cpu` 关掉。
+- On an idle machine it keeps total CPU around 30%.
+- It runs in a systemd slice with the lowest weight and uses `SCHED_IDLE`, so **it gives up the CPU completely whenever anything else needs it**. In testing, other workloads were barely affected.
+- To turn it off: `sudo systemctl disable --now keepalive-cpu`.
 
-## 抢到之后
+## After you get the instance
 
-- **开新端口要改两处**：OCI 控制台里子网的安全列表，以及实例里的防火墙。Ubuntu 镜像默认用 iptables，只放行 22 端口。
-- 在 Billing → Budgets 设一个小额预算告警，万一产生费用能第一时间知道。
-- 这台实例占用了 A1 免费额度。想重新抢，要先在控制台终止旧实例。
+- **Opening a new port takes two changes**: the subnet's security list in the OCI Console, and the firewall on the instance. Ubuntu images use iptables and only allow port 22 by default.
+- Set a small budget alert under Billing → Budgets so you hear about any charge right away.
+- The instance uses your A1 allowance. To try again, terminate the old instance in the Console first.
 
-## 常见问题
+## Troubleshooting
 
-- **一直 `A1 capacity unavailable`**：正常，就是在等容量，让它继续跑。
-- **`NotAuthenticated` / 401**：`~/.oci/config` 里的 fingerprint、key_file 或 user/tenancy 有误。
-- **提示不是主区域**：把配置里的 `region` 改成提示中的主区域。
-- **`LimitExceeded`**：账户的服务限制不够，或者已有实例占满了额度。
-- **提示有未完成的启动请求**：上一次请求结果不明确。先到控制台的 Instances 页面看有没有新实例，确认后再处理状态文件（默认在 `~/.local/state/oci-a1-retry/`）。
+- **`A1 capacity unavailable` again and again**: expected. It is waiting for capacity; let it run.
+- **`NotAuthenticated` / 401**: check `fingerprint`, `key_file`, `user` and `tenancy` in `~/.oci/config`.
+- **"not the home region"**: set `region` in your config to the home region named in the message.
+- **`LimitExceeded`**: your service limits are too low, or existing instances already use the allowance.
+- **"unresolved launch"**: the previous request had an ambiguous result. Check the Console's Instances page for a new instance before touching the state file (default location `~/.local/state/oci-a1-retry/`).
 
-## 测试
+## Tests
 
 ```sh
 python -m unittest -v
 ```
 
-测试用模拟的 OCI 请求，覆盖：请求参数、AD 轮换、Retry Token 复用、已接受实例的恢复、免费额度检查、镜像与子网选择、保活配置。
+The tests use mocked OCI calls. They cover the request payload, AD rotation, retry-token reuse, recovery of an accepted launch, the free-allowance checks, image and subnet selection, and the keep-alive config.
 
-## 致谢与声明
+## Credits and disclaimer
 
-重试思路参考了 [a1-hunter](https://github.com/ethereaglehq/oracle-free-tier-instance-hunter) 和 [oci-arm-catcher](https://github.com/deeplabua/oci-arm-catcher)。本项目与 Oracle 无关，请遵守 Oracle Cloud 的服务条款，风险自负。
+The retry approach draws on [a1-hunter](https://github.com/ethereaglehq/oracle-free-tier-instance-hunter) and [oci-arm-catcher](https://github.com/deeplabua/oci-arm-catcher). This project is not affiliated with Oracle. Follow Oracle Cloud's terms of service; use at your own risk.
 
-以 [MIT 许可证](LICENSE) 发布。
+Released under the [MIT License](LICENSE).
